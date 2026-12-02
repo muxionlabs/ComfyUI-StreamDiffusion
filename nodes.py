@@ -1,3 +1,5 @@
+import json
+
 import torch
 # --- Modular ControlNet+TRT nodes ---
 from streamdiffusion import create_wrapper_from_config
@@ -5,6 +7,13 @@ from PIL import Image
 import numpy as np
 import torch
 from torchvision.transforms.functional import to_tensor
+
+from .stream_controls import (
+    PromptTransition,
+    apply_conditioning_scales,
+    changed_updates,
+    parse_controlnets_json,
+)
 
 # 1. Config node
 class ControlNetTRTConfig:
@@ -57,7 +66,10 @@ class ControlNetTRTConfig:
                 "delta": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 3.0, "step": 0.01, "tooltip": "Delta multiplier for virtual residual noise, affecting image diversity."}),
                 # Engine build only flag
                 "compile_engines_only": ("BOOLEAN", {"default": False, "tooltip": "If True, only compile TensorRT engines without loading the model. If False, compile and load for inference."}),
-            }
+            },
+            "optional": {
+                "controlnets_json": ("STRING", {"default": "", "multiline": True, "tooltip": "Several ControlNets as a JSON list of {model_id, preprocessor, conditioning_scale, preprocessor_params, enabled}. Overrides the single ControlNet fields; all are loaded at boot so their scales can be changed live."}),
+            },
         }
     RETURN_TYPES = ("MULTICONTROL_CONFIG",)
     FUNCTION = "build_config"
@@ -96,6 +108,9 @@ class ControlNetTRTConfig:
                     "high_threshold": kwargs["high_threshold"]
                 },
             })
+        declared = parse_controlnets_json(kwargs.get("controlnets_json", ""))
+        if declared is not None and kwargs.get("use_controlnet", True):
+            controlnet_config = declared
         # Build IPAdapter config
         ipadapter_config = []
         ipadapter_enabled = kwargs.get("ipadapter_enabled", True)
@@ -206,6 +221,8 @@ class ControlNetTRTEngineCreator:
 class ControlNetTRTStreamingSampler:
     # Track which wrapper instances have been warmed up
     _warmed_wrappers = set()
+    # Per-wrapper live state: params already sent and the prompt transition.
+    _live_state = {}
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -232,6 +249,8 @@ class ControlNetTRTStreamingSampler:
                 # ControlNet major updatable fields
                 "controlnet_model_id": ("STRING", {"tooltip": "Switch to a different ControlNet model."}),
                 "conditioning_scale": ("FLOAT", {"tooltip": "ControlNet conditioning strength. Higher = stronger effect."}),
+                "conditioning_scales": ("STRING", {"default": "", "tooltip": "Per-ControlNet strengths as JSON: a list by position, or an object keyed by index or model_id."}),
+                "prompt_transition_s": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 60.0, "step": 0.1, "tooltip": "Seconds to ease (slerp) from the previous prompt to a new one. 0 switches immediately."}),
                 "controlnet_enabled": ("BOOLEAN", {"default": None, "tooltip": "Enable or disable ControlNet conditioning."}),
                 "preprocessor": ("STRING", {"tooltip": "Select the preprocessor type (e.g. canny, depth, hed, lineart, sharpen)."}),
                 "conditioning_channels": ("INT", {"tooltip": "Number of conditioning channels for ControlNet (advanced)."}),
@@ -416,20 +435,48 @@ class ControlNetTRTStreamingSampler:
                 update_kwargs["controlnet_config"] = controlnet_config
                 config["controlnets"] = controlnet_config
 
-        if update_kwargs and hasattr(wrapper, "update_stream_params"):
-            wrapper.update_stream_params(**update_kwargs)
+        # Per-ControlNet strengths (multi-ControlNet). Applied after the single
+        # ControlNet fields so they win for every index they name.
+        scales = kwargs.get("conditioning_scales", None)
+        if scales and config.get("controlnets"):
+            controlnets = update_kwargs.get("controlnet_config", config["controlnets"])
+            apply_conditioning_scales(controlnets, scales)
+            config["controlnets"] = controlnets
+            update_kwargs["controlnet_config"] = controlnets
+
+        state = self._live_state.setdefault(id(wrapper), {"applied": {}})
+        # Only send what changed: update_stream_params re-diffs ControlNets and
+        # timesteps, which is wasted work on every frame when nothing moved.
+        changes = changed_updates(state["applied"], update_kwargs)
+        if changes and hasattr(wrapper, "update_stream_params"):
+            wrapper.update_stream_params(**changes)
+            state["applied"].update(json.loads(json.dumps(changes, default=str)))
 
         # --- END DYNAMIC PARAM UPDATE LOGIC ---
 
-        # Prompt/neg prompt for backward compatibility
+        # Prompt: ease from the previous prompt over prompt_transition_s (slerp).
         prompt = kwargs.get("prompt", None)
+        if prompt is None:
+            prompt = config.get("prompt", "")
         negative_prompt = kwargs.get("negative_prompt", None)
-        if (prompt is not None and prompt != config.get("prompt", "")) or (negative_prompt is not None and negative_prompt != config.get("negative_prompt", "")):
-            print(f"[ControlNetTRTStreamingSampler] Updating prompt/negative_prompt via update_prompt (clear_blending=False)")
-            new_prompt = prompt if prompt is not None else config.get("prompt", "")
-            new_negative_prompt = negative_prompt if negative_prompt is not None else config.get("negative_prompt", "")
-            if hasattr(wrapper, "update_prompt"):
-                wrapper.update_prompt(new_prompt, new_negative_prompt, clear_blending=False)
+        if negative_prompt is None:
+            negative_prompt = config.get("negative_prompt", "")
+        transition = state.get("transition")
+        if transition is None:
+            transition = state["transition"] = PromptTransition(config.get("prompt", ""))
+            state["prompt_weights"] = transition.weights()
+            state["negative_prompt"] = config.get("negative_prompt", "")
+        transition.set(prompt, kwargs.get("prompt_transition_s", None) or 0.0)
+        weights = transition.weights()
+        if weights != state["prompt_weights"] or negative_prompt != state["negative_prompt"]:
+            if hasattr(wrapper, "update_stream_params"):
+                wrapper.update_stream_params(
+                    prompt_list=weights,
+                    negative_prompt=negative_prompt,
+                    prompt_interpolation_method="slerp",
+                )
+            state["prompt_weights"] = weights
+            state["negative_prompt"] = negative_prompt
 
         # Convert input to PIL and resize
         if isinstance(input_image, torch.Tensor):
