@@ -10,6 +10,7 @@ from torchvision.transforms.functional import to_tensor
 
 from .stream_controls import (
     PromptTransition,
+    StreamSwitch,
     apply_conditioning_scales,
     changed_updates,
     parse_controlnets_json,
@@ -251,6 +252,7 @@ class ControlNetTRTStreamingSampler:
                 "conditioning_scale": ("FLOAT", {"tooltip": "ControlNet conditioning strength. Higher = stronger effect."}),
                 "conditioning_scales": ("STRING", {"default": "", "tooltip": "Per-ControlNet strengths as JSON: a list by position, or an object keyed by index or model_id."}),
                 "prompt_transition_s": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 60.0, "step": 0.1, "tooltip": "Seconds to ease (slerp) from the previous prompt to a new one. 0 switches immediately."}),
+                "stream_id": ("STRING", {"default": "", "tooltip": "Id of the stream the frames belong to. When it changes, the new stream starts with its own prompt (no ease) and its own frames (the denoising batch is refilled)."}),
                 "controlnet_enabled": ("BOOLEAN", {"default": None, "tooltip": "Enable or disable ControlNet conditioning."}),
                 "preprocessor": ("STRING", {"tooltip": "Select the preprocessor type (e.g. canny, depth, hed, lineart, sharpen)."}),
                 "conditioning_channels": ("INT", {"tooltip": "Number of conditioning channels for ControlNet (advanced)."}),
@@ -466,6 +468,13 @@ class ControlNetTRTStreamingSampler:
             transition = state["transition"] = PromptTransition(config.get("prompt", ""))
             state["prompt_weights"] = transition.weights()
             state["negative_prompt"] = config.get("negative_prompt", "")
+        switch = state.setdefault("stream", StreamSwitch())
+        if switch.changed(kwargs.get("stream_id", None)):
+            # A new stream starts on its own prompt and frames, not the last stream's.
+            transition.cut(prompt)
+            reset = getattr(getattr(wrapper, "stream", None), "reset_latent_buffer", None)
+            if callable(reset):
+                reset()
         transition.set(prompt, kwargs.get("prompt_transition_s", None) or 0.0)
         weights = transition.weights()
         if weights != state["prompt_weights"] or negative_prompt != state["negative_prompt"]:
