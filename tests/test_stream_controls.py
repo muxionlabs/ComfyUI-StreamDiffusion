@@ -86,3 +86,26 @@ def test_changed_updates_compares_by_value():
     assert sc.changed_updates(previous, {"t_index_list": [0, 12], "delta": 0.6}) == {
         "t_index_list": [0, 12]
     }
+
+
+def test_prompt_cut_ends_an_ease_at_once():
+    now = [0.0]
+    transition = sc.PromptTransition("old", clock=lambda: now[0])
+    transition.set("new", 4.0)
+    now[0] = 1.0
+    assert len(transition.weights()) == 2
+    transition.cut("next")
+    assert transition.weights() == [("next", 1.0)]
+    transition.set("next", 4.0)  # same prompt: no ease starts
+    assert transition.weights() == [("next", 1.0)]
+
+
+def test_stream_switch_fires_once_per_new_id():
+    switch = sc.StreamSwitch()
+    assert switch.changed(None) is False  # input absent
+    assert switch.changed("") is True  # first stream, even unnamed
+    assert switch.changed("") is False
+    assert switch.changed("session-a") is True
+    assert switch.changed("session-a") is False
+    assert switch.changed(None) is False
+    assert switch.changed("") is True  # back to the idle stream

@@ -4,6 +4,7 @@
 * ``apply_conditioning_scales``: per-ControlNet strengths from the sampler.
 * ``PromptTransition``: ease (slerp) from the old prompt to a new one over time.
 * ``changed_updates``: only send params that changed since the last frame.
+* ``StreamSwitch``: tell when the frames start coming from another stream.
 """
 
 from __future__ import annotations
@@ -114,6 +115,11 @@ class PromptTransition:
         self.started = self._clock()
         self.duration = max(0.0, float(duration_s))
 
+    def cut(self, prompt: str) -> None:
+        """Switch to ``prompt`` at once, ending any ease in progress."""
+        self.source = self.target = prompt
+        self.duration = 0.0
+
     def weights(self) -> list[tuple[str, float]]:
         """Prompt list for this frame; a single entry once the ease has finished."""
         if self.duration <= 0 or self.source == self.target:
@@ -134,3 +140,22 @@ def changed_updates(previous: dict[str, Any], current: dict[str, Any]) -> dict[s
 
     return {name: value for name, value in current.items()
             if name not in previous or key(previous[name]) != key(value)}
+
+
+class StreamSwitch:
+    """Tracks the sampler's ``stream_id`` input.
+
+    A new id means a new viewer: their first frame must not show the last
+    stream's look (an ease from its prompt, or its frames still in the
+    denoising batch).
+    """
+
+    def __init__(self) -> None:
+        self.current: str | None = None
+
+    def changed(self, stream_id: Any) -> bool:
+        """True the first time a new id is seen. ``None`` (input absent) never switches."""
+        if stream_id is None or str(stream_id) == self.current:
+            return False
+        self.current = str(stream_id)
+        return True
